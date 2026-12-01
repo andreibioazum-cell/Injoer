@@ -57,8 +57,35 @@ def stage_assets(source: Path, destination: Path) -> list[Path]:
     return staged
 
 
+def find_android_jar(sdk: Path) -> Path:
+    """Находит установленный android.jar (API 35, 34 или старший доступный)."""
+    for api in ("android-35", "android-34", "android-36", "android-37.0"):
+        candidate = sdk / "platforms" / api / "android.jar"
+        if candidate.is_file():
+            return candidate
+    platforms_dir = sdk / "platforms"
+    if platforms_dir.is_dir():
+        found = sorted(platforms_dir.glob("android-*/android.jar"), reverse=True)
+        if found:
+            return found[0]
+    raise ValueError(f"Android platform android.jar не установлен в {platforms_dir}")
+
+
+def find_build_tool(sdk: Path, tool_name: str) -> Path:
+    """Находит утилиту Android build-tools (34.0.0 или доступную версию)."""
+    preferred = sdk / "build-tools" / "34.0.0" / tool_name
+    if preferred.is_file():
+        return preferred
+    bt_dir = sdk / "build-tools"
+    if bt_dir.is_dir():
+        found = sorted(bt_dir.glob(f"*/{tool_name}"), reverse=True)
+        if found:
+            return found[0]
+    raise ValueError(f"Android build-tools ({tool_name}) не установлен в {bt_dir}")
+
+
 def build_android_activity(source: Path, apk_root: Path) -> Path | None:
-    """Собирает системный мост Android в classes.dex."""
+    """Собирает Android-лаунчер и системный мост в classes.dex."""
     sources = sorted(source.rglob("*.java")) if source.is_dir() else []
     if not sources:
         return None
@@ -69,15 +96,15 @@ def build_android_activity(source: Path, apk_root: Path) -> Path | None:
         return None
 
     sdk = Path(sdk_value).resolve()
-    android_jar = sdk / "platforms" / "android-35" / "android.jar"
-    d8 = sdk / "build-tools" / "34.0.0" / "d8"
+    android_jar = find_android_jar(sdk)
+    d8 = find_build_tool(sdk, "d8")
     javac = shutil.which("javac")
     if not javac:
+        java_home = os.environ.get("JAVA_HOME")
+        if java_home and (Path(java_home) / "bin" / "javac").is_file():
+            javac = str(Path(java_home) / "bin" / "javac")
+    if not javac:
         raise ValueError("javac не найден")
-    if not android_jar.is_file():
-        raise ValueError(f"Android API 35 не установлен: {android_jar}")
-    if not d8.is_file():
-        raise ValueError(f"Android build-tools 34.0.0 не установлен: {d8}")
 
     apk_root = apk_root.resolve()
     classes_dir = apk_root / ".java-classes"

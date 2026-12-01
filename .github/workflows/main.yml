@@ -1,8 +1,14 @@
-name: Build Cubic Battle 4 (Pure C)
+name: Build Cubic Battle 4 Launcher APK
 
 on:
   push:
   workflow_dispatch:
+    inputs:
+      include_native:
+        description: 'Bundle C/Vulkan game (libcb_game.so) inside the APK'
+        required: false
+        default: 'false'
+        type: boolean
 
 permissions:
   contents: read
@@ -12,8 +18,8 @@ defaults:
     shell: bash
 
 jobs:
-  build-android:
-    name: Build Android APK (Android 8-15)
+  build-android-launcher:
+    name: Build Android Launcher APK (Java UI + C Core Ready)
     runs-on: ubuntu-latest
     env:
       CC: clang
@@ -21,7 +27,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Verify pure-C project layout
+      - name: Verify project layout
         run: |
           set -euo pipefail
           test -f src/game/game.c
@@ -32,9 +38,11 @@ jobs:
           test -d platform/android
           test ! -e game
           test ! -e native
+          grep -q 'android:name="com.cb4.LauncherActivity"' platform/android/AndroidManifest.xml
           grep -q 'android:name="com.cb4.GameActivity"' platform/android/AndroidManifest.xml
           grep -q 'android:value="cb_game"' platform/android/AndroidManifest.xml
           grep -q 'android:versionCode="[0-9]\+"' platform/android/AndroidManifest.xml
+          grep -q '^package com.cb4;' platform/android/java/com/cb4/LauncherActivity.java
           grep -q '^package com.cb4;' platform/android/java/com/cb4/GameActivity.java
           grep -q 'Java_com_cb4_GameActivity_nativeReplaceText' src/platform/android/keyboard.inc
           grep -q 'Java_com_cb4_PresenceJobService_nativePresence' src/platform/android/presence_job.inc
@@ -44,7 +52,7 @@ jobs:
             exit 1
           fi
 
-      - name: Check native game sources
+      - name: Check sources and tests
         run: |
           clang -std=c99 -Wall -Wextra -Werror -pedantic \
             -Isrc -I. -Itools/host_test/stub -fsyntax-only src/game/game.c
@@ -55,25 +63,13 @@ jobs:
           python3 tools/test_cloud_progress.py
           python3 tools/test_promo.py
           python3 tools/test_presence.py
+          python3 tools/test_launcher.py
 
-      - name: Setup Java for Android build tools
+      - name: Setup Java 17
         uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
-
-      - name: Prepare debug signing key
-        run: |
-          set -euo pipefail
-          umask 077
-          KEY_DIR="$RUNNER_TEMP/cb4-signing"
-          mkdir -p "$KEY_DIR"
-          keytool -genkeypair -v \
-            -keystore "$KEY_DIR/debug.keystore" -storetype PKCS12 \
-            -storepass android -alias androiddebugkey -keypass android \
-            -keyalg RSA -keysize 2048 -validity 10000 \
-            -dname "CN=Android Debug,O=Android,C=US"
-          echo "Using a temporary Android debug signing key"
 
       - name: Install Android SDK packages
         run: |
@@ -92,66 +88,27 @@ jobs:
           yes | "$SDKM" --licenses > /dev/null || true
           "$SDKM" "platforms;android-35" "build-tools;34.0.0"
 
-      - name: Setup Android NDK
+      - name: Setup Android NDK (optional C bundle)
+        if: ${{ inputs.include_native == true }}
         uses: nttld/setup-ndk@v1
         id: ndk
         with:
           ndk-version: r25c
 
-      - name: Stage assets
-        run: python3 stage_assets.py assets staging/assets
-
-      - name: Build native libraries
+      - name: Build and sign Launcher APK
         env:
-          NDK_ROOT: ${{ steps.ndk.outputs.ndk-path }}
+          ANDROID_NDK_ROOT: ${{ steps.ndk.outputs.ndk-path }}
         run: |
           set -euo pipefail
-          TOOLCHAIN="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          GLUE="$NDK_ROOT/sources/android/native_app_glue"
-          SOURCES=(src/game/game.c src/engine/runtime.c src/platform/android/android_main.c "$GLUE/android_native_app_glue.c")
-          COMMON=(-std=c99 -O3 -s -fPIC -shared -Isrc -I. -I"$GLUE" -landroid -llog -ldl -lm -lvulkan)
-          mkdir -p staging/lib/arm64-v8a staging/lib/armeabi-v7a staging/lib/x86_64
-          "$TOOLCHAIN/aarch64-linux-android26-clang" "${SOURCES[@]}" "${COMMON[@]}" \
-            -o staging/lib/arm64-v8a/libcb_game.so
-          "$TOOLCHAIN/armv7a-linux-androideabi26-clang" "${SOURCES[@]}" "${COMMON[@]}" \
-            -o staging/lib/armeabi-v7a/libcb_game.so
-          "$TOOLCHAIN/x86_64-linux-android26-clang" "${SOURCES[@]}" "${COMMON[@]}" \
-            -o staging/lib/x86_64/libcb_game.so
-
-      - name: Package and align APK
-        run: |
-          set -euo pipefail
-          BT="$ANDROID_HOME/build-tools/34.0.0"
-          "$BT/aapt" package -f \
-            -M platform/android/AndroidManifest.xml \
-            -S platform/android/res \
-            -I "$ANDROID_HOME/platforms/android-35/android.jar" \
-            -F unsigned.apk ./staging/
-          "$BT/zipalign" -v 4 unsigned.apk aligned.apk
-
-      - name: Sign APK with debug key
-        run: |
-          set -euo pipefail
-          BT="$ANDROID_HOME/build-tools/34.0.0"
-          KEY_DIR="$RUNNER_TEMP/cb4-signing"
-          "$BT/apksigner" sign \
-            --ks "$KEY_DIR/debug.keystore" --ks-type PKCS12 \
-            --ks-pass pass:android --ks-key-alias androiddebugkey --key-pass pass:android \
-            --out Game.apk aligned.apk
-
-      - name: Verify APK
-        run: |
-          set -euo pipefail
-          BT="$ANDROID_HOME/build-tools/34.0.0"
-          "$BT/aapt" dump badging Game.apk | head -n 5
-          "$BT/apksigner" verify --verbose --print-certs Game.apk
-
-      - name: Delete temporary signing key
-        if: ${{ always() }}
-        run: rm -rf -- "${RUNNER_TEMP:?}/cb4-signing"
+          if [ "${{ inputs.include_native }}" = "true" ]; then
+            python3 tools/build_apk.py --with-native --out CB4-Launcher.apk
+          else
+            python3 tools/build_apk.py --out CB4-Launcher.apk
+          fi
+          "$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging CB4-Launcher.apk | head -n 15
 
       - uses: actions/upload-artifact@v4
         with:
-          name: Cubic-Battle-4-Full-C-APK
-          path: Game.apk
+          name: Cubic-Battle-4-Launcher-APK
+          path: CB4-Launcher.apk
           if-no-files-found: error
